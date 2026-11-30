@@ -143,7 +143,8 @@ Stack, container, and Kubernetes env values come back as `[REDACTED]`. The respo
 so a payload built from a redacted read would either clear every variable (Env
 omitted) or store the literal `[REDACTED]` (sentinel echoed). The MCP closes
 that loop on the request side, for `StackUpdate`, `StackUpdateGit`,
-`StackGitRedeploy` and `EdgeStackUpdate` (whose key is `EnvVars`, not `Env`):
+`StackGitRedeploy`, `EdgeStackUpdate` and `edgeStackUpdateFromGit` (the
+edge-stack tools use `EnvVars`, not `Env`):
 
 | You send | What the server does |
 |---|---|
@@ -153,8 +154,9 @@ that loop on the request side, for `StackUpdate`, `StackUpdateGit`,
 | `Env` with real values | passes through untouched |
 | sentinel for a name the stack doesn't have | fails closed with a `ToolError`; nothing is sent |
 
-For `EdgeStackUpdate` the same table applies with `EnvVars` in place of `Env`
-(and `EdgeStackInspect` returns it under that name).
+For the edge-stack tools (`EdgeStackUpdate`, `edgeStackUpdateFromGit`) the same
+table applies with `EnvVars` in place of `Env` (`EdgeStackInspect` returns it
+under that name).
 
 So: round-trip a redacted stack normally, keep the names it gave you, and drop
 a name from the list to delete that variable. Never substitute the sentinel for

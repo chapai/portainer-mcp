@@ -63,6 +63,7 @@ ENV_KEY_BY_TOOL = {
     "StackUpdateGit": "Env",
     "StackGitRedeploy": "Env",
     "EdgeStackUpdate": "EnvVars",
+    "edgeStackUpdateFromGit": "EnvVars",
 }
 
 STACK_ENV_TOOLS = frozenset(ENV_KEY_BY_TOOL)
@@ -73,6 +74,7 @@ _READ_PATH = {
     "StackUpdateGit": "/stacks/{id}",
     "StackGitRedeploy": "/stacks/{id}",
     "EdgeStackUpdate": "/edge_stacks/{id}",
+    "edgeStackUpdateFromGit": "/edge_stacks/{id}",
 }
 
 # The subset where an omitted env list can mean "clear" upstream.
@@ -82,7 +84,7 @@ _READ_PATH = {
 # back is a no-op where upstream already keeps it, so preserving is correct
 # either way — it only costs the read.
 _OMITTED_ENV_CLEARS = frozenset(
-    {"StackUpdate", "StackUpdateGit", "EdgeStackUpdate"}
+    {"StackUpdate", "StackUpdateGit", "EdgeStackUpdate", "edgeStackUpdateFromGit"}
 )
 
 _MISSING = object()

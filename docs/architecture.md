@@ -363,10 +363,12 @@ duration of the call: never logged, never in an error, never returned.
 `EdgeStackUpdate` carries the same hazard under a different key: its
 payload property is `EnvVars` (`[]portainer.Pair`), `EdgeStackInspect`
 returns it, and redaction matches `envvars` too — so an echoed payload
-stores the sentinel on the edge stack. It gets the same treatment,
-reading `GET /edge_stacks/{id}`, with the same rules; because its
-handler is not documented as guarding on nil, an omitted `EnvVars` is
-preserved rather than assumed safe (a no-op where upstream keeps it).
+stores the sentinel on the edge stack. `edgeStackUpdateFromGit`
+(`PUT /edge_stacks/{id}/git`) is the same payload shape and the same
+key. Both get the same treatment, reading `GET /edge_stacks/{id}`, with
+the same rules; because neither handler is documented as guarding on
+nil, an omitted `EnvVars` is preserved rather than assumed safe (a
+no-op where upstream keeps it).
 
 ### Guidance gate — `guidance.py`
 

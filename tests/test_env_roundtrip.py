@@ -12,12 +12,18 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.providers.openapi import MCPType, RouteMap
 
-from portainer_mcp.env_roundtrip import StackEnvRoundTripMiddleware
+from portainer_mcp.env_roundtrip import (
+    ENV_KEY_BY_TOOL,
+    StackEnvRoundTripMiddleware,
+    _READ_PATH,
+)
 from portainer_mcp.redaction import SENTINEL
+from portainer_mcp.server import SPEC_PATH
 
 CURRENT = [
     {"name": "MCP_PROXY_AUTH_TOKEN", "value": "real-token"},
@@ -399,3 +405,108 @@ async def test_edge_stack_update_wire_body_carries_the_stored_value():
     }
     assert str(write.url) == "http://test/edge_stacks/3"
     assert [str(r.url) for r in reads] == ["http://test/edge_stacks/3"]
+
+
+# --- against the spec the server actually ships ------------------------------
+#
+# The from_openapi tests above build their own minimal spec, so they prove the
+# middleware works for *a* spec that agrees with ENV_KEY_BY_TOOL — not for the
+# one the server loads. A `make specs` re-run that renames `EnvVars`, changes an
+# operationId, or adds a stack-write operation leaves those tests green while
+# the round-trip silently stops matching (that is how `edgeStackUpdateFromGit`
+# went missing). These read data/portainer-patched.yaml and check the mapping
+# against it in both directions.
+
+_CREATE_MARKER = "/create/"
+
+
+def _shipped_spec() -> dict:
+    return yaml.safe_load(SPEC_PATH.read_text())
+
+
+def _deref(spec: dict, node):
+    schemas = spec["components"]["schemas"]
+    for _ in range(5):
+        if not (isinstance(node, dict) and "$ref" in node):
+            break
+        node = schemas[node["$ref"].rsplit("/", 1)[-1]]
+    return node
+
+
+def _props(spec: dict, schema) -> set[str]:
+    schema = _deref(spec, schema or {})
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    return set(props) if isinstance(props, dict) else set()
+
+
+def _body_keys(spec: dict, op: dict) -> set[str]:
+    for media in ((op.get("requestBody") or {}).get("content") or {}).values():
+        if keys := _props(spec, media.get("schema")):
+            return keys
+    return set()
+
+
+def _response_keys(spec: dict, op: dict) -> set[str]:
+    for code, response in (op.get("responses") or {}).items():
+        if not str(code).startswith("2"):
+            continue
+        for media in (response.get("content") or {}).values():
+            if keys := _props(spec, media.get("schema")):
+                return keys
+    return set()
+
+
+def _operations(spec: dict):
+    for path, item in spec["paths"].items():
+        for method, op in item.items():
+            if isinstance(op, dict) and op.get("operationId"):
+                yield path, method, op
+
+
+def _env_key(keys: set[str]) -> str | None:
+    env = {k for k in keys if k.lower() in ("env", "envvars")}
+    return next(iter(env)) if len(env) == 1 else None
+
+
+def test_every_env_carrying_update_in_the_shipped_spec_is_covered():
+    # The direction that matters: a stack-write operation that carries an env
+    # list but is absent from the mapping stores the sentinel verbatim.
+    # Creates are excluded — there is no prior state to round-trip, so the
+    # caller can only be sending values it supplied itself.
+    spec = _shipped_spec()
+    found: dict[str, str] = {}
+    for path, method, op in _operations(spec):
+        if method == "get" or _CREATE_MARKER in path:
+            continue
+        if key := _env_key(_body_keys(spec, op)):
+            found[op["operationId"]] = key
+
+    assert found == dict(ENV_KEY_BY_TOOL), (
+        "shipped spec and ENV_KEY_BY_TOOL disagree; missing from the mapping: "
+        f"{sorted(set(found) - set(ENV_KEY_BY_TOOL))}; "
+        f"stale in the mapping: {sorted(set(ENV_KEY_BY_TOOL) - set(found))}; "
+        f"key mismatches: "
+        f"{ {t: (found[t], ENV_KEY_BY_TOOL[t]) for t in set(found) & set(ENV_KEY_BY_TOOL) if found[t] != ENV_KEY_BY_TOOL[t]} }"
+    )
+
+
+@pytest.mark.parametrize("tool,key", sorted(ENV_KEY_BY_TOOL.items()))
+def test_mapping_matches_the_shipped_spec(tool: str, key: str):
+    spec = _shipped_spec()
+    ops = {op["operationId"]: (path, method, op) for path, method, op in _operations(spec)}
+    assert tool in ops, f"{tool} is not an operationId in the shipped spec"
+    path, _method, op = ops[tool]
+
+    assert key in _body_keys(spec, op), f"{tool} has no `{key}` in its body"
+
+    read_path = _READ_PATH[tool]
+    # The read must target the resource the write belongs to, and must be the
+    # path the write hangs off (/stacks/{id}/git/redeploy -> /stacks/{id}).
+    assert path == read_path or path.startswith(f"{read_path}/"), (
+        f"{tool}: read path {read_path} is not a prefix of write path {path}"
+    )
+    get_op = spec["paths"][read_path].get("get")
+    assert get_op is not None, f"{read_path} has no GET to read the env from"
+    assert key in _response_keys(spec, get_op), (
+        f"{read_path} GET does not return `{key}`, so the read would come back empty"
+    )
