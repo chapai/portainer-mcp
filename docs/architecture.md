@@ -329,36 +329,6 @@ nothing to match.
 guide, and `select` — the cap's escape hatch — is a no-op there, so a
 truncated guide would be a dead end.
 
-### Request shaping — `env_roundtrip.py`
-
-Redaction creates a request-side hazard that the response layers can't
-see. Portainer's stack update handlers replace the whole env list:
-
-```go
-stack.Env = payload.Env   // api/http/handler/stacks/stack_update.go
-stack.Env = payload.Env   // .../stack_update_git.go
-```
-
-so a caller holding only the sentinel has no safe payload — omit `Env`
-and the variables are cleared (a `${VAR}` in the compose file then
-deploys as an empty string), echo it back and the literal `[REDACTED]`
-is stored and deployed. `StackGitRedeploy` guards with
-`if payload.Env != nil`, so it is safe only for the omission case.
-
-`StackEnvRoundTripMiddleware` sits inside the guidance gate and outside
-the tool call. For `StackUpdate`, `StackUpdateGit` and
-`StackGitRedeploy` it reads the stack's current env with the caller's
-own credential (`GET /stacks/{id}` — a server-side call, not a tool
-response, so no redaction applies) and rewrites the payload: an omitted
-`Env` becomes the current list, a `[REDACTED]` value is replaced by the
-stored value of that name, and a sentinel with no matching variable
-raises a `ToolError` instead of being forwarded. `Env: []` and real
-values pass through, so explicit clears and ordinary edits keep
-Portainer's replace semantics (drop a name to delete that variable).
-The read is skipped when the payload carries no sentinel, so the cost
-falls only on round-trips that need it. Values live in memory for the
-duration of the call: never logged, never in an error, never returned.
-
 ### Guidance gate — `guidance.py`
 
 The full hygiene guide is too large for the MCP `instructions` field
