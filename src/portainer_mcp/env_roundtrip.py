@@ -29,6 +29,12 @@ because this is not a tool response) and rewrites the payload:
 Replacement semantics are otherwise unchanged, so dropping a name from the
 list still deletes that variable. Values are held in memory only: never
 logged, never echoed in an error, never returned to the caller.
+
+Edge stacks carry the same hazard under a different key: `EdgeStackUpdate`
+takes `EnvVars` (`[]portainer.Pair`), `EdgeStackInspect` returns it, and
+`redaction.py` redacts `envvars` as well — so an echoed payload stores the
+sentinel on the edge stack just the same. It gets the same treatment, reading
+`GET /edge_stacks/{id}`.
 """
 
 from __future__ import annotations
@@ -45,14 +51,39 @@ from portainer_mcp import redaction
 
 logger = logging.getLogger("portainer_mcp")
 
-# Tools whose payload carries a stack `Env` list. StackUpdate and
-# StackUpdateGit assign it unconditionally (`stack.Env = payload.Env`), so a
-# missing list clears the env; StackGitRedeploy guards with `if payload.Env
-# != nil`, so there omitting the list already preserves it.
-STACK_ENV_TOOLS = frozenset({"StackUpdate", "StackUpdateGit", "StackGitRedeploy"})
+# Tools whose payload carries an env list, mapped to the key that list uses in
+# both the request body and the inspect response. StackUpdate and StackUpdateGit
+# assign it unconditionally (`stack.Env = payload.Env`), so a missing list
+# clears the env; StackGitRedeploy guards with `if payload.Env != nil`, so there
+# omitting the list already preserves it. EdgeStackUpdate carries the same
+# hazard under `EnvVars`, which `redaction.py` redacts too (`_ENV_KEYS` matches
+# `envvars`).
+ENV_KEY_BY_TOOL = {
+    "StackUpdate": "Env",
+    "StackUpdateGit": "Env",
+    "StackGitRedeploy": "Env",
+    "EdgeStackUpdate": "EnvVars",
+}
 
-# The subset where an omitted `Env` means "clear" upstream.
-_OMITTED_ENV_CLEARS = frozenset({"StackUpdate", "StackUpdateGit"})
+STACK_ENV_TOOLS = frozenset(ENV_KEY_BY_TOOL)
+
+# Where each tool's resource is read from before the write is forwarded.
+_READ_PATH = {
+    "StackUpdate": "/stacks/{id}",
+    "StackUpdateGit": "/stacks/{id}",
+    "StackGitRedeploy": "/stacks/{id}",
+    "EdgeStackUpdate": "/edge_stacks/{id}",
+}
+
+# The subset where an omitted env list can mean "clear" upstream.
+#
+# EdgeStackUpdate is included deliberately. Its handler is not documented as
+# guarding on nil the way StackGitRedeploy's is, and sending the current list
+# back is a no-op where upstream already keeps it, so preserving is correct
+# either way — it only costs the read.
+_OMITTED_ENV_CLEARS = frozenset(
+    {"StackUpdate", "StackUpdateGit", "EdgeStackUpdate"}
+)
 
 _MISSING = object()
 
@@ -100,30 +131,29 @@ def _current_by_name(current: Any) -> dict[str, Any]:
     return out
 
 
-def _resolve(env: list, by_name: dict[str, Any], tool: str) -> list:
+def _no_stored_value(name: Any, tool: str, key: str) -> ToolError:
+    return ToolError(
+        f"{tool}: cannot restore {name!r} — the stack has no env "
+        f"variable by that name, so {redaction.SENTINEL} has no "
+        f"stored value behind it. Supply a real value, or omit "
+        f"`{key}` to keep the stack's current variables."
+    )
+
+
+def _resolve(env: list, by_name: dict[str, Any], tool: str, key: str) -> list:
     """Replace sentinels with the stored values, failing closed on unknowns."""
     resolved: list = []
     for item in env:
         if isinstance(item, dict) and item.get("value") == redaction.SENTINEL:
             name = item.get("name")
             if not isinstance(name, str) or name not in by_name:
-                raise ToolError(
-                    f"{tool}: cannot restore {name!r} — the stack has no env "
-                    f"variable by that name, so {redaction.SENTINEL} has no "
-                    "stored value behind it. Supply a real value, or omit "
-                    "`Env` to keep the stack's current variables."
-                )
+                raise _no_stored_value(name, tool, key)
             resolved.append({**item, "value": by_name[name]})
             continue
         if isinstance(item, str) and item.endswith(f"={redaction.SENTINEL}"):
             name = item[: -len(f"={redaction.SENTINEL}")]
             if name not in by_name:
-                raise ToolError(
-                    f"{tool}: cannot restore {name!r} — the stack has no env "
-                    f"variable by that name, so {redaction.SENTINEL} has no "
-                    "stored value behind it. Supply a real value, or omit "
-                    "`Env` to keep the stack's current variables."
-                )
+                raise _no_stored_value(name, tool, key)
             resolved.append(f"{name}={by_name[name]}")
             continue
         resolved.append(item)
@@ -142,7 +172,7 @@ class StackEnvRoundTripMiddleware(Middleware):
         super().__init__()
         self._client = client
 
-    async def _fetch_env(self, stack_id: Any, tool: str) -> Any:
+    async def _fetch_env(self, stack_id: Any, tool: str, key: str) -> Any:
         try:
             ident = int(stack_id)
         except (TypeError, ValueError):
@@ -151,7 +181,7 @@ class StackEnvRoundTripMiddleware(Middleware):
                 "values against the stack's current state"
             ) from None
         try:
-            response = await self._client.get(f"/stacks/{ident}")
+            response = await self._client.get(_READ_PATH[tool].format(id=ident))
         except httpx.HTTPError as exc:
             raise ToolError(
                 f"{tool}: could not read the stack's current env to resolve "
@@ -171,7 +201,7 @@ class StackEnvRoundTripMiddleware(Middleware):
                 f"{tool}: the stack read returned non-JSON while resolving "
                 f"{redaction.SENTINEL} env values; the update was not sent"
             ) from exc
-        return body.get("Env") if isinstance(body, dict) else None
+        return body.get(key) if isinstance(body, dict) else None
 
     async def on_call_tool(
         self,
@@ -180,10 +210,11 @@ class StackEnvRoundTripMiddleware(Middleware):
     ):
         tool = context.message.name
         arguments = context.message.arguments
-        if tool not in STACK_ENV_TOOLS or not isinstance(arguments, dict):
+        key = ENV_KEY_BY_TOOL.get(tool)
+        if key is None or not isinstance(arguments, dict):
             return await call_next(context)
 
-        raw = arguments.get("Env", _MISSING)
+        raw = arguments.get(key, _MISSING)
         if raw is None:
             raw = _MISSING
 
@@ -191,12 +222,13 @@ class StackEnvRoundTripMiddleware(Middleware):
             if tool not in _OMITTED_ENV_CLEARS:
                 # Upstream already treats nil as "keep"; nothing to fix.
                 return await call_next(context)
-            current = await self._fetch_env(arguments.get("id"), tool)
-            arguments["Env"] = current if isinstance(current, list) else []
+            current = await self._fetch_env(arguments.get("id"), tool, key)
+            arguments[key] = current if isinstance(current, list) else []
             logger.info(
-                "stack env preserved on %s (Env omitted; %d variable(s) restored)",
+                "stack env preserved on %s (%s omitted; %d variable(s) restored)",
                 tool,
-                len(arguments["Env"]),
+                key,
+                len(arguments[key]),
             )
             return await call_next(context)
 
@@ -206,14 +238,14 @@ class StackEnvRoundTripMiddleware(Middleware):
             return await call_next(context)
         if isinstance(raw, str):
             # Normalize so the schema sees the array it asked for.
-            arguments["Env"] = env
+            arguments[key] = env
 
         if not any(_is_sentinel_item(item) for item in env):
             return await call_next(context)
 
-        current = await self._fetch_env(arguments.get("id"), tool)
-        resolved = _resolve(env, _current_by_name(current), tool)
-        arguments["Env"] = resolved
+        current = await self._fetch_env(arguments.get("id"), tool, key)
+        resolved = _resolve(env, _current_by_name(current), tool, key)
+        arguments[key] = resolved
         logger.info(
             "stack env resolved on %s (%d sentinel value(s) restored)",
             tool,

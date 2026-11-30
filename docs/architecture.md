@@ -346,8 +346,9 @@ is stored and deployed. `StackGitRedeploy` guards with
 `if payload.Env != nil`, so it is safe only for the omission case.
 
 `StackEnvRoundTripMiddleware` sits inside the guidance gate and outside
-the tool call. For `StackUpdate`, `StackUpdateGit` and
-`StackGitRedeploy` it reads the stack's current env with the caller's
+the tool call. For `StackUpdate`, `StackUpdateGit`,
+`StackGitRedeploy` and `EdgeStackUpdate` it reads the stack's current
+env with the caller's
 own credential (`GET /stacks/{id}` — a server-side call, not a tool
 response, so no redaction applies) and rewrites the payload: an omitted
 `Env` becomes the current list, a `[REDACTED]` value is replaced by the
@@ -358,6 +359,14 @@ Portainer's replace semantics (drop a name to delete that variable).
 The read is skipped when the payload carries no sentinel, so the cost
 falls only on round-trips that need it. Values live in memory for the
 duration of the call: never logged, never in an error, never returned.
+
+`EdgeStackUpdate` carries the same hazard under a different key: its
+payload property is `EnvVars` (`[]portainer.Pair`), `EdgeStackInspect`
+returns it, and redaction matches `envvars` too — so an echoed payload
+stores the sentinel on the edge stack. It gets the same treatment,
+reading `GET /edge_stacks/{id}`, with the same rules; because its
+handler is not documented as guarding on nil, an omitted `EnvVars` is
+preserved rather than assumed safe (a no-op where upstream keeps it).
 
 ### Guidance gate — `guidance.py`
 

@@ -12,7 +12,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.providers.openapi import MCPType, RouteMap
 
 from portainer_mcp.env_roundtrip import StackEnvRoundTripMiddleware
 from portainer_mcp.redaction import SENTINEL
@@ -240,3 +242,160 @@ async def test_stack_without_env_yields_an_empty_list():
     ctx = _ctx("StackUpdate", id=10)
     await _run(mw, ctx)
     assert ctx.message.arguments["Env"] == []
+
+
+# --- edge stacks (`EnvVars`, same hazard, different key) --------------------
+
+
+async def test_edge_stack_sentinel_resolved_under_envvars():
+    # EdgeStackUpdate takes `EnvVars` ([]portainer.Pair) and EdgeStackInspect
+    # returns it; redaction.py redacts `envvars` too, so an echoed payload
+    # would store the sentinel on the edge stack.
+    client = FakeClient(body={"Id": 3, "EnvVars": CURRENT})
+    mw = StackEnvRoundTripMiddleware(client)
+    ctx = _ctx(
+        "EdgeStackUpdate", id=3, EnvVars=[{"name": "OTHER", "value": SENTINEL}]
+    )
+    await _run(mw, ctx)
+    assert client.calls == ["/edge_stacks/3"]
+    assert ctx.message.arguments["EnvVars"] == [{"name": "OTHER", "value": "real-other"}]
+    assert "Env" not in ctx.message.arguments
+
+
+async def test_edge_stack_omitted_envvars_is_preserved():
+    client = FakeClient(body={"Id": 3, "EnvVars": CURRENT})
+    mw = StackEnvRoundTripMiddleware(client)
+    ctx = _ctx("EdgeStackUpdate", id=3, StackFileContent="services: {}")
+    await _run(mw, ctx)
+    assert client.calls == ["/edge_stacks/3"]
+    assert ctx.message.arguments["EnvVars"] == CURRENT
+
+
+async def test_edge_stack_unknown_sentinel_names_envvars_in_the_error():
+    client = FakeClient(body={"Id": 3, "EnvVars": CURRENT})
+    mw = StackEnvRoundTripMiddleware(client)
+    ctx = _ctx("EdgeStackUpdate", id=3, EnvVars=[{"name": "GHOST", "value": SENTINEL}])
+    with pytest.raises(ToolError) as excinfo:
+        await _run(mw, ctx)
+    message = str(excinfo.value)
+    assert "GHOST" in message
+    assert "`EnvVars`" in message
+    assert "real-token" not in message
+
+
+# --- end-to-end through FastMCP.from_openapi ---------------------------------
+#
+# The unit tests above stub `context` and `call_next`, so they stay green even
+# if the middleware never fires in the real server: a tool name that does not
+# match the spec's operationId, a body key of `Env` where the spec says
+# `EnvVars`, or an argument mutation that never reaches the forwarded request
+# are all invisible to them — and each one silently restores the data loss.
+# These build the server the way server.py does and assert the wire body.
+
+_ID = {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}
+
+_PAIR = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "value": {"type": "string"}},
+}
+
+
+def _spec(path: str, operation_id: str, env_key: str) -> dict:
+    return {
+        "openapi": "3.0.0",
+        "info": {"title": "t", "version": "1"},
+        "servers": [{"url": "http://test"}],
+        "paths": {
+            path: {
+                "get": {
+                    "operationId": f"{operation_id}Inspect",
+                    "parameters": [_ID],
+                    "responses": {"200": {"description": "ok"}},
+                },
+                "put": {
+                    "operationId": operation_id,
+                    "parameters": [_ID],
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        env_key: {
+                                            "type": "array",
+                                            "items": {"$ref": "#/components/schemas/Pair"},
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "ok"}},
+                },
+            }
+        },
+        "components": {"schemas": {"Pair": _PAIR}},
+    }
+
+
+async def _forwarded(
+    tool: str, args: dict, *, path: str, env_key: str, current: list
+) -> tuple[httpx.Request, list[httpx.Request]]:
+    """Call `tool` on a real from_openapi server; return (write request, reads)."""
+    writes: list[httpx.Request] = []
+    reads: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            reads.append(request)
+            return httpx.Response(200, json={"Id": 3, env_key: current})
+        writes.append(request)
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    mcp = FastMCP.from_openapi(
+        openapi_spec=_spec(path, tool, env_key),
+        client=client,
+        route_maps=[RouteMap(methods="*", mcp_type=MCPType.TOOL)],
+        validate_output=False,
+    )
+    mcp.add_middleware(StackEnvRoundTripMiddleware(client))
+
+    await mcp.call_tool(tool, args)
+    (write,) = writes
+    return write, reads
+
+
+async def test_stack_update_wire_body_carries_the_stored_value():
+    write, reads = await _forwarded(
+        "StackUpdate",
+        {"id": 3, "Env": [{"name": "OTHER", "value": SENTINEL}]},
+        path="/stacks/{id}",
+        env_key="Env",
+        current=CURRENT,
+    )
+    assert json.loads(write.content) == {
+        "Env": [{"name": "OTHER", "value": "real-other"}]
+    }
+    assert str(write.url) == "http://test/stacks/3"
+    assert [str(r.url) for r in reads] == ["http://test/stacks/3"]
+
+
+async def test_edge_stack_update_wire_body_carries_the_stored_value():
+    # The case the review caught: the key is `EnvVars`, and the read is
+    # /edge_stacks/{id} — neither is reachable by the stubbed unit tests.
+    write, reads = await _forwarded(
+        "EdgeStackUpdate",
+        {"id": 3, "EnvVars": [{"name": "OTHER", "value": SENTINEL}]},
+        path="/edge_stacks/{id}",
+        env_key="EnvVars",
+        current=CURRENT,
+    )
+    assert json.loads(write.content) == {
+        "EnvVars": [{"name": "OTHER", "value": "real-other"}]
+    }
+    assert str(write.url) == "http://test/edge_stacks/3"
+    assert [str(r.url) for r in reads] == ["http://test/edge_stacks/3"]
