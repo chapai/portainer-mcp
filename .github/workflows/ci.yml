@@ -5,6 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # The runner intermittently fails with "Resource temporarily unavailable
+  # (os error 11)" while uv *clones* a cached file into a build environment
+  # (seen for the Rust setup script and for packaging's LICENSE). That is
+  # reflink (FICLONE) on the runner's overlayfs returning EAGAIN rather than
+  # falling back, not anything in this repo — copying sidesteps it. The
+  # concurrency caps keep uv from opening many at once.
+  UV_LINK_MODE: copy
+  UV_CONCURRENT_INSTALLS: "1"
+  UV_CONCURRENT_DOWNLOADS: "1"
+  UV_CONCURRENT_BUILDS: "1"
+
 jobs:
   test:
     runs-on: ubuntu-latest
